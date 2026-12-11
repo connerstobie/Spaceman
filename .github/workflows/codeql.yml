@@ -19,7 +19,7 @@ on:
 jobs:
   analyze-swift:
     name: Analyze Swift
-    runs-on: macos-latest
+    runs-on: macos-26-intel  # Intel: the Apple-chip pool queues past GitHub's 15-minute limit
 
     permissions:
       security-events: write

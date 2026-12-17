@@ -217,7 +217,8 @@ the user's map lives in `~/Library/Application Support/devspaces/`).
 - **Protocol:** `update` writes `requests/<id>.json` (0700 dir); every window's helper sees it, one
   claims it by atomic rename, answers in `responses/<id>.json`. Requests with a `folder` are only
   claimed by that folder's window. Types: `open`, `devtools`, `check-update`, `quit`, `close` (folder-targeted;
-  refused while the window has unsaved files).
+  refused while the window has unsaved files), `close-chat` (closes the one Claude Code chat tab whose label is
+  the given title or its shortened form; refused when none or more than one fits).
 - **A locked screen cannot switch Spaces** (Spaceman posts the gesture, macOS ignores it). Windows still
   reopen at once, on the Space showing; Update.app then waits (bounded) for the unlock and moves each to
   its Space by close and reopen, never a window whose Claude chat wrote in the last 90 seconds or has a

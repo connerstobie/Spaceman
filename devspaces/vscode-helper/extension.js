@@ -143,6 +143,9 @@ async function perform(request) {
             respond(request.id, true);
             await vscode.commands.executeCommand('workbench.action.closeWindow');
             return 'answered';
+        case 'close-chat':
+            await closeChatTab(request.title);
+            return;
         case 'quit':
             log.appendLine('Quitting VS Code.');
             // Answer before quitting; nothing runs after the command.
@@ -196,6 +199,36 @@ async function openBrowserDevTools(title) {
     if (previous && previous !== column && previous <= ordinals.length) {
         await vscode.commands.executeCommand(`workbench.action.focus${ordinals[previous - 1]}EditorGroup`);
     }
+}
+
+// Closes one Claude Code chat tab by its chat title. The tab label is that title, cut short
+// with a trailing ellipsis when it is long, so a cut label matches a title it starts. Exactly
+// one tab must match: two chats whose titles cut to the same label are refused, never guessed.
+async function closeChatTab(title) {
+    if (typeof title !== 'string' || title.length === 0 || title.length > 200) {
+        throw new Error('Close-chat needs a title.');
+    }
+    const matches = chatTabs().filter((tab) => labelFits(tab.label, title));
+    if (matches.length !== 1) {
+        throw new Error(matches.length === 0 ? 'No chat tab with that title.' : 'More than one chat tab fits that title.');
+    }
+    log.appendLine(`Closing the chat tab "${matches[0].label}".`);
+    if (!await vscode.window.tabGroups.close(matches[0])) {
+        throw new Error('The tab did not close.');
+    }
+}
+
+function chatTabs() {
+    return vscode.window.tabGroups.all.flatMap((group) => group.tabs).filter((tab) =>
+        tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith('claudeVSCodePanel'));
+}
+
+function labelFits(label, title) {
+    if (label === title) {
+        return true;
+    }
+    const cut = label.endsWith('…') ? label.slice(0, -1) : null;
+    return Boolean(cut) && cut.length >= 8 && title.startsWith(cut);
 }
 
 function resolveTarget(requested) {

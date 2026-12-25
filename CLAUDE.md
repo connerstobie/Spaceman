@@ -198,14 +198,15 @@ The resolution logic lives in static methods so tests can call them without inst
 ## devspaces/ — the `update` command (update apps, keep every window on its Space)
 
 Conner's `update` (bashrc alias) and the Spotlight app "Update" update Chrome, VS Code and the
-Claude Code extension, then reopen each VS Code window on its Spaceman Space. ONE command, no
+Claude Code extension, reopen each VS Code window on its Spaceman Space, wake every Claude chat that
+was open and tell the cut-off ones to carry on. ONE command, no
 subcommands and no setup step, at Conner's explicit ask (19 Oct 2026: "one command ... simple");
 anything it needs is built or installed by that command itself. Do not add subcommands back.
 The repo is PUBLIC: nothing personal goes in `devspaces/` (no paths, repo names, URLs or Space names;
 the user's map lives in `~/Library/Application Support/devspaces/`).
 
-- **NEVER run `update` from a Claude session without asking.** It quits VS Code, which kills every
-  Claude session on the Mac, this one included. Its read-only functions (`take_snapshot`,
+- **NEVER run `update` from a Claude session without asking.** It quits VS Code, which cuts off every
+  Claude session on the Mac, this one included. Warn the working ones first. Its read-only functions (`take_snapshot`,
   `plan_lines`, `editor_state`) are safe to call by importing the file.
 - **Why a helper extension (`devspaces/vscode-helper`), not the `code` command.** On macOS,
   `LaunchMainService.start` calls `app.focus({steal: true})` before opening a window, and with
@@ -218,13 +219,22 @@ the user's map lives in `~/Library/Application Support/devspaces/`).
   claims it by atomic rename, answers in `responses/<id>.json`. Requests with a `folder` are only
   claimed by that folder's window. Types: `open`, `devtools`, `check-update`, `quit`, `close` (folder-targeted;
   refused while the window has unsaved files), `close-chat` (closes the one Claude Code chat tab whose label is
-  the given title or its shortened form; refused when none or more than one fits).
-- **A locked screen cannot switch Spaces** (Spaceman posts the gesture, macOS ignores it). Windows still
-  reopen at once, on the Space showing; Update.app then waits (bounded) for the unlock and moves each to
-  its Space by close and reopen, never a window whose Claude chat wrote in the last 90 seconds or has a
-  command running under its extension host (a background task dies with its window).
+  the given title or its shortened form; refused when none or more than one fits), `open-chat` (wakes one chat by
+  its session id), `front-tabs` (puts back the tabs that were in front before the first `open-chat`).
+- **Behind a locked screen macOS ignores Spaceman's switch gesture**, so `spacectl show` has the window server
+  switch (refused when unlocked). The Dock is not told: the Space that was showing is put back at the end. A
+  window that lands elsewhere all the same is moved after the unlock by close and reopen, never one whose
+  Claude chat wrote in the last 90 seconds or has a command running. No process can move another app's window.
 - **Updating always quits VS Code, whatever is running**: busy chats and background tasks are listed
   as a warning, never a refusal.
+- **Every chat comes back awake** (`wake_chats`): VS Code restores a chat's tab asleep, and a sleeping chat takes
+  no message and is archived on claude.ai. Which chats were open is read from `~/.claude/sessions` right before
+  the quit; each is woken inside its own window by the Claude extension's command, never by a `vscode://` link
+  (that needs `code --status`). One that was working or had a command running gets a message to carry on, sent
+  by one short headless Claude turn, since only a chat can message a chat.
+- **A VS Code that hangs is ended** (`quit_vscode`), never while `Backups` holds an unsaved file, with every helper
+  program it leaves behind. Each `code` call that met the hanging copy waits as a second copy on an alert box
+  nobody can click: those end first.
 - **The work runs inside `~/Applications/Update.app`** (an osacompile applet that calls
   `update --app`), so VS Code quitting cannot kill it and it has its own macOS permissions (Automation for
   Spaceman and Chrome; Screen Recording only when started from Spotlight, for window titles).
@@ -240,9 +250,9 @@ the user's map lives in `~/Library/Application Support/devspaces/`).
   Window titles from `CGWindowListCopyWindowInfo` need Screen Recording for the responsible app.
   VS Code's integrated browser saves only a tab's URL and title, so DevTools (and DevTools' device
   mode) must be reopened with `workbench.action.browser.toggleDevTools` on the front browser tab.
-- **Unproven until the first real run:** whether Chrome's `--restore-last-session` puts windows back
-  on their Spaces on macOS 26 (Chromium reported the AppKit side broken on macOS 15.1, issue
-  373928194). `update` records Chrome windows per Space and reports any Space that lost its Chrome window.
+- **Chrome's `--restore-last-session` puts its windows back on their Spaces** with the screen unlocked; behind a
+  locked screen that is unproven. `update` records Chrome windows per Space and reports any Space that lost its
+  Chrome window.
 
 ## Ledger
 

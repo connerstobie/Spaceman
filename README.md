@@ -315,6 +315,10 @@ update, asks once, then quits, updates and reopens. "Update" in Spotlight runs t
   `code --install-extension --force` for Claude Code, only in the profiles of the windows being reopened.
 - **Each window's layout comes back:** VS Code restores a folder's editors (Claude Code tab, browser tab and its URL)
   on its own; `update` also reopens DevTools on the browser tab that was in front, which VS Code does not save.
+- **Claude Code chats keep going:** VS Code restores a chat's tab asleep, so `update` wakes every chat that was open
+  and tells the ones that were cut off in the middle of work to carry on (one short headless Claude turn).
+- **Works behind a locked screen:** macOS ignores the usual switch there, so the window server is asked for the Space.
+- **A VS Code that hangs is ended** instead of quit, unless it holds unsaved files.
 - **Needs:** Spaceman 1.29.0 or later, Xcode command line tools (`swiftc`), Node (`npx`, to package the helper).
 - Logs go to `~/Library/Logs/devspaces/`, state to `~/Library/Application Support/devspaces/`.
 

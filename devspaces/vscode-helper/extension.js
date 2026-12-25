@@ -25,6 +25,8 @@ const READY = path.join(BASE, 'ready');
 const MAX_AGE_MS = 60 * 1000;
 const REQUEST_FILE = /^[A-Za-z0-9_-]{1,64}\.json$/;
 const REQUEST_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const ORDINALS = ['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth'];
 
 let log;
 let queue = Promise.resolve();
@@ -146,6 +148,12 @@ async function perform(request) {
         case 'close-chat':
             await closeChatTab(request.title);
             return;
+        case 'open-chat':
+            await openChat(request.session);
+            return;
+        case 'front-tabs':
+            await showFrontTabs();
+            return;
         case 'quit':
             log.appendLine('Quitting VS Code.');
             // Answer before quitting; nothing runs after the command.
@@ -180,7 +188,6 @@ function meantForThisWindow(file) {
 // browser tab that was in front. The tab API cannot see browser tabs' addresses;
 // they show as tabs with no known input, matched here by page title.
 async function openBrowserDevTools(title) {
-    const ordinals = ['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth'];
     const groups = vscode.window.tabGroups.all;
     const unknownInput = (group) => group.activeTab && group.activeTab.input === undefined;
     // The saved title picks the tab; a dev server that is down changes the title, so fall back
@@ -190,14 +197,14 @@ async function openBrowserDevTools(title) {
     const group = titled.length === 1 ? titled[0] : untyped.length === 1 ? untyped[0] : undefined;
     // viewColumn counts groups in the order they appear, as the focus commands do.
     const column = group?.viewColumn;
-    if (!column || column > ordinals.length) {
+    if (!column || column > ORDINALS.length) {
         throw new Error('No browser tab in front.');
     }
     const previous = vscode.window.tabGroups.activeTabGroup.viewColumn;
-    await vscode.commands.executeCommand(`workbench.action.focus${ordinals[column - 1]}EditorGroup`);
+    await vscode.commands.executeCommand(`workbench.action.focus${ORDINALS[column - 1]}EditorGroup`);
     await vscode.commands.executeCommand('workbench.action.browser.toggleDevTools');
-    if (previous && previous !== column && previous <= ordinals.length) {
-        await vscode.commands.executeCommand(`workbench.action.focus${ordinals[previous - 1]}EditorGroup`);
+    if (previous && previous !== column && previous <= ORDINALS.length) {
+        await vscode.commands.executeCommand(`workbench.action.focus${ORDINALS[previous - 1]}EditorGroup`);
     }
 }
 
@@ -215,6 +222,38 @@ async function closeChatTab(title) {
     log.appendLine(`Closing the chat tab "${matches[0].label}".`);
     if (!await vscode.window.tabGroups.close(matches[0])) {
         throw new Error('The tab did not close.');
+    }
+}
+
+// The tab in front of each group before the first chat was woken: [column, index], and the group in use.
+let fronts;
+
+// Wakes one Claude Code chat. VS Code brings a chat's tab back asleep, and its chat runs again only
+// once the tab is shown: the extension's own command shows that tab, or opens one when it is gone.
+async function openChat(session) {
+    if (typeof session !== 'string' || !SESSION_ID.test(session)) {
+        throw new Error('Open-chat needs a session id.');
+    }
+    const { all, activeTabGroup } = vscode.window.tabGroups;
+    fronts ??= {
+        inUse: activeTabGroup.viewColumn,
+        tabs: all.map((group) => [group.viewColumn, group.tabs.indexOf(group.activeTab)]),
+    };
+    await vscode.commands.executeCommand('claude-vscode.editor.open', session);
+}
+
+// Waking puts each chat's tab in front of its group: put back the tabs that were.
+async function showFrontTabs() {
+    const { inUse, tabs } = fronts ?? { tabs: [] };
+    fronts = undefined;
+    for (const [column, index] of tabs) {
+        if (index >= 0 && column <= ORDINALS.length) {
+            await vscode.commands.executeCommand(`workbench.action.focus${ORDINALS[column - 1]}EditorGroup`);
+            await vscode.commands.executeCommand('workbench.action.openEditorAtIndex', index);
+        }
+    }
+    if (inUse && inUse <= ORDINALS.length) {
+        await vscode.commands.executeCommand(`workbench.action.focus${ORDINALS[inUse - 1]}EditorGroup`);
     }
 }
 

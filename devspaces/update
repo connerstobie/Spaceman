@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """update: update Chrome, VS Code and the Claude Code extension, then reopen every
-VS Code window on the Spaceman Space it came from. One command, no options needed.
+VS Code window on the Spaceman Space it came from, wake every Claude chat that was open
+in them and tell the ones that were cut off to carry on. One command, no options needed.
 
 It builds or installs whatever it needs on its own (the spacectl helper, the VS Code
 helper extension, ~/Applications/Update.app), shows what will update, asks once, then
@@ -12,6 +13,7 @@ Standard library only; runs on the system /usr/bin/python3 (3.9).
 """
 
 import argparse
+import concurrent.futures
 import datetime
 import fcntl
 import hashlib
@@ -20,6 +22,7 @@ import os
 import plistlib
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -53,6 +56,8 @@ VSCODE_BINARY = VSCODE / "Contents/MacOS/Code"
 CODE_CLI = VSCODE / "Contents/Resources/app/bin/code"
 VSCODE_USER = HOME / "Library/Application Support/Code/User"
 VSCODE_UPDATE_API = "https://update.code.visualstudio.com/api/update/darwin-universal/stable/"
+VSCODE_LOCK = VSCODE_USER.parent / "code.lock"  # the pid of the one VS Code that holds the windows
+VSCODE_BACKUPS = VSCODE_USER.parent / "Backups"  # unsaved files, one file each below a folder per window
 SHIPIT_STATE = HOME / "Library/Caches/com.microsoft.VSCode.ShipIt/ShipItState.plist"
 CHROME = Path("/Applications/Google Chrome.app")
 CHROME_ID = "com.google.Chrome"
@@ -63,6 +68,8 @@ GOOGLE_UPDATER = HOME / (
 )
 SPACEMAN_ID = "io.github.connerstobie.Spaceman"
 CLAUDE_EXT = "anthropic.claude-code"
+CHATS = HOME / ".claude/sessions"  # one record per running Claude chat: its pid, session, folder, name and state
+CLAUDE_CLI = HOME / ".local/bin/claude"
 HELPER_EXT = "connerstobie.devspaces-helper"
 HELPER_SRC = REPO / "vscode-helper"
 SKIP_PROFILES = {"Work"}  # a different Mac's setup; update never installs or updates anything there
@@ -189,7 +196,7 @@ def ask(question, buttons, default):
 
 def spacectl(*args):
     result = run([SPACECTL, *args], timeout=10, check=True)
-    return int(result.stdout.strip()) if args[0] == "active" else json.loads(result.stdout)
+    return int(result.stdout.strip()) if args[0] in ("active", "show") else json.loads(result.stdout)
 
 
 def active_space():
@@ -240,6 +247,12 @@ def resolve_space(saved, spaces):
 def switch_to(space_id):
     if active_space() == space_id:
         return True
+    if screen_locked():
+        try:
+            return spacectl("show", space_id) == space_id
+        except Failure as error:
+            say(str(error))
+            return False
     for _ in range(2):
         osascript(f'tell application id "{SPACEMAN_ID}" to switch to space with space id {int(space_id)}')
         if wait_for(lambda: active_space() == space_id, 4, 0.1):
@@ -249,8 +262,8 @@ def switch_to(space_id):
 
 
 def screen_locked():
-    """True while the screen is locked. Spaces cannot be switched then: the switch gesture is
-    posted but macOS ignores it, so every window would open on the Space already showing."""
+    """True while the screen is locked. macOS ignores Spaceman's switch gesture then, so switch_to asks
+    the window server instead (spacectl show), and the Space that was showing is put back at the end."""
     try:
         result = run(["/usr/sbin/ioreg", "-n", "Root", "-d1", "-a"], timeout=10, binary=True)
         users = plistlib.loads(result.stdout).get("IOConsoleUsers") or []
@@ -655,12 +668,79 @@ def stage_vscode_update():
 
 
 def quit_vscode():
+    """Ask VS Code to quit, and end it when it does not answer: a VS Code that hangs refuses every
+    `code` call and link, and nobody can click its boxes away on a locked screen. Never with unsaved files."""
     if not running(VSCODE_BINARY):
         return True
+    first = read_json(VSCODE_LOCK)
+    copies = [pid for pid in vscode_programs() if pid != first]
+    if copies and isinstance(first, int):
+        # Each `code` call that found the first copy hanging waits on an alert box of its own.
+        say(f"Ending {len(copies)} waiting second copies of VS Code")
+        end_programs(copies)
+    under = descendants(first) if isinstance(first, int) else []
     answer = request("quit", 10) if live_helpers() else None
     if not answer or not answer.get("ok"):
         osascript(f'ignoring application responses\ntell application id "{VSCODE_ID}" to quit\nend ignoring')
-    return wait_for(lambda: not running(VSCODE_BINARY), 90, 0.5)
+    if not wait_for(lambda: not running(VSCODE_BINARY), 45, 0.5):
+        if any(path.is_file() for path in VSCODE_BACKUPS.glob("*/*/*")):
+            say("VS Code does not quit and holds unsaved files, so it is left alone")
+            return wait_for(lambda: not running(VSCODE_BINARY), 45, 0.5)
+        say("VS Code does not answer: ending it")
+        end_programs(vscode_programs())
+    # A hanging helper program or chat can outlive its VS Code and keep a core busy.
+    gone = lambda: not any(alive(pid, started) for pid, started in under)
+    if not wait_for(gone, 15, 0.5):
+        left = [pid for pid, started in under if alive(pid, started)]
+        say(f"Ending {len(left)} programs VS Code left behind")
+        end_programs(left)
+    return not running(VSCODE_BINARY)
+
+
+def vscode_programs():
+    """The pids of every VS Code main program, second copies too."""
+    pattern = "^" + re.escape(str(VSCODE_BINARY)).replace("\\ ", " ") + "( |$)"
+    return [int(pid) for pid in run(["/usr/bin/pgrep", "-a", "-f", pattern]).stdout.split()]
+
+
+def programs():
+    """{pid: (parent pid, start time, command)} of everything running."""
+    table = {}
+    for line in run(["/bin/ps", "-axo", "pid=,ppid=,lstart=,command="], timeout=10).stdout.splitlines():
+        parts = line.split(None, 7)
+        if len(parts) == 8 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), " ".join(parts[2:7]), parts[7])
+    return table
+
+
+def descendants(root):
+    """[(pid, start time)] of VS Code's own helper programs and the Claude chats under this one: what a
+    quit ends. A dev server or another command a chat or a terminal started is not in it."""
+    table = programs()
+    found, stack = [], [root]
+    while stack:
+        parent = stack.pop()
+        for pid, (above, started, command) in table.items():
+            if above == parent:
+                stack.append(pid)
+                if command.startswith(str(VSCODE)) or "/anthropic.claude-code-" in command.split(" ")[0]:
+                    found.append((pid, started))
+    return found
+
+
+def alive(pid, started):
+    return programs().get(pid, (0, ""))[1] == started
+
+
+def end_programs(pids):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                continue
+        if wait_for(lambda: not set(pids) & set(programs()), 8, 0.5):
+            return
 
 
 def quit_chrome():
@@ -732,17 +812,15 @@ def restore_devtools(window, browser):
 
 
 def restore_windows(report, snapshot, skip=()):
-    """Reopen every snapshot window on its Space. One window's trouble never stops the rest,
-    and if VS Code is still closed at the end it is opened bare so its own restore runs.
-
-    With the screen locked no Space can be switched to, so every window opens on the one showing
-    (still opened at once: a window can run work that must not wait for him to come back).
-    Those windows are returned, and place_after_unlock moves them once the screen unlocks."""
+    """Reopen every snapshot window on its Space, behind a locked screen too. One window's trouble
+    never stops the rest, and if VS Code is still closed at the end it is opened bare so its own
+    restore runs. A window that landed elsewhere behind the lock (still opened at once: its chats
+    must not wait) is returned, and place_after_unlock moves it once the screen unlocks."""
     _, spaces = current_spaces()
     start = active_space()
     locked = screen_locked()
     if locked:
-        say("Screen locked: windows open on this Space and move to their own once it unlocks")
+        say("Screen locked: the window server switches the Spaces")
     landed, misplaced, deferred = 0, [], []
     for window in snapshot["windows"]:
         name = Path(window["path"]).name
@@ -756,7 +834,7 @@ def restore_windows(report, snapshot, skip=()):
             space = resolve_space(window["space"], spaces)
             if not space:
                 report.warn(f"{space_label(window['space'])} Space Is Gone, {name} Opened Here")
-            elif not locked and not switch_to(space["id"]):
+            elif not switch_to(space["id"]):
                 report.warn(f"Could Not Switch To {space_label(space)}")
             browser = editor_state(window["uri"]) if window["kind"] == "folder" else None
             say(f"Opening {name} on {space_label(space or window['space'])}")
@@ -780,12 +858,12 @@ def restore_windows(report, snapshot, skip=()):
             report.warn(f"{name}: {error}")
     for title in snapshot.get("unmatched") or []:
         report.warn(f"Not Reopened: {title}")
-    if not locked:
-        try:
-            final = resolve_space(snapshot["active"], spaces)
-            switch_to(final["id"] if final else start)
-        except Failure as error:
-            say(f"Could not switch back: {error}")
+    try:
+        # Behind the lock always the Space that was showing: the Dock still thinks it is.
+        final = None if locked else resolve_space(snapshot["active"], spaces)
+        switch_to(final["id"] if final else start)
+    except Failure as error:
+        say(f"Could not switch back: {error}")
     if snapshot["windows"] and not running(VSCODE_BINARY):
         report.warn("Windows Did Not Reopen, VS Code Restored Them On One Space")
         run(CLEAN_ENV + ["/usr/bin/open", "-a", VSCODE])
@@ -824,9 +902,9 @@ def claude_project(path):
     return HOME / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(path))
 
 
-def claude_commands_under(root_pid):
+def claude_commands_under(root_pid, listing=None):
     """True when a Claude chat under this process (a window's extension host) has a command running."""
-    listing = run(["/bin/ps", "-axo", "pid=,ppid=,command="], timeout=10).stdout
+    listing = listing or run(["/bin/ps", "-axo", "pid=,ppid=,command="], timeout=10).stdout
     children, commands = {}, {}
     for line in listing.splitlines():
         parts = line.split(None, 2)
@@ -870,6 +948,108 @@ def windows_with_tasks():
     return sorted(names)
 
 
+# ---------------------------------------------------------------- claude chats
+
+def awake():
+    """{session: its record} for every Claude chat running in a VS Code window now."""
+    chats = {}
+    for file in CHATS.glob("*.json"):
+        chat = read_json(file) or {}
+        pid, session = chat.get("pid"), chat.get("sessionId")
+        if chat.get("entrypoint") != "claude-vscode" or not (isinstance(pid, int) and session and chat.get("cwd")):
+            continue
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            continue
+        chats[session] = chat
+    return chats
+
+
+def open_chats():
+    """{folder: [{session, name, cut}]} for every one of them. `cut`: it is in the middle of a turn or has a
+    command running, so quitting VS Code cuts it off."""
+    listing = run(["/bin/ps", "-axo", "pid=,ppid=,command="], timeout=10).stdout
+    chats = {}
+    for session, chat in awake().items():
+        chats.setdefault(os.path.realpath(chat["cwd"]), []).append({
+            "session": session, "name": chat.get("name") or session[:8],
+            "cut": chat.get("status") != "idle" or claude_commands_under(chat["pid"], listing)})
+    return chats
+
+
+def wake_window(folder, chats):
+    """Wake one window's chats; returns the ones that did not come back.
+
+    VS Code brings chat tabs back asleep: only the tab in front of each group starts its chat again.
+    A sleeping chat takes no message, and claude.ai files it under Archived, so the phone loses it."""
+    if not wait_for(lambda: folder in {os.path.realpath(f) for f in live_helpers().values() if f}, 120, 0.5):
+        say(f"{Path(folder).name} has no helper; its chats stay asleep")
+        return chats
+    time.sleep(8)  # the chats in front start by themselves
+    for chat in chats:
+        if chat["session"] in awake():
+            continue
+        answer = request("open-chat", 40, folder=folder, session=chat["session"])
+        if not answer or not answer.get("ok"):
+            say(f"{chat['name']} in {Path(folder).name}: {(answer or {}).get('error') or 'no answer'}")
+        wait_for(lambda: chat["session"] in awake(), 25, 0.5)
+    request("front-tabs", 20, folder=folder)
+    running_now = awake()
+    return [chat for chat in chats if chat["session"] not in running_now]
+
+
+def wake_chats(report, chats):
+    """Every chat that was open when its window closed runs again, and a cut-off one carries on."""
+    if not chats:
+        return
+    count = sum(len(mine) for mine in chats.values())
+    say(f"Waking {count} Claude chats")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(chats)) as pool:
+        lost = [chat for left in pool.map(lambda pair: wake_window(*pair), chats.items()) for chat in left]
+    if count > len(lost):
+        report.ok(f"{count - len(lost)} Chat{'s' if count - len(lost) != 1 else ''} Awake Again")
+    for chat in lost:
+        report.warn(f"{chat['name']} Did Not Wake")
+    cut = [chat for mine in chats.values() for chat in mine if chat["cut"] and chat not in lost]
+    if cut:
+        carry_on(report, cut)
+
+
+CARRY_ON = (
+    "Automatic message from the update command on this Mac, which the user asked to run: VS Code was quit and "
+    "reopened at {when} to install updates, and it cut you off in the middle of a turn or a command. Look at what "
+    "your last step really did before you repeat it, start again whatever you still need running in the background, "
+    "and carry on with the work you had.")
+
+
+def carry_on(report, cut):
+    """Tell each chat that was cut off to go on. Only a chat can message a chat, so one short headless
+    Claude turn does it, allowed to list chats and message them and nothing else."""
+    now = awake()
+    names = {chat["session"]: now[chat["session"]].get("name") or chat["name"] for chat in cut if chat["session"] in now}
+    listed = "\n".join(names.values())
+    prompt = (f"Call ListAgents once. Then call SendMessage once for each chat named here, with exactly the message "
+              f"below as its text, and do nothing else.\n\nChats:\n{listed}\n\nMessage:\n"
+              + CARRY_ON.format(when=time.strftime("%-I:%M %p")))
+    env = [part for part in CLEAN_ENV if not part.startswith("PATH=")] + [f"PATH={os.environ['PATH']}"]
+    try:
+        run(env + [CLAUDE_CLI, "-p", prompt, "--model", "sonnet", "--tools", "ListAgents,SendMessage,ToolSearch",
+                   "--strict-mcp-config", "--permission-mode", "dontAsk",
+                   "--allowedTools", "ListAgents", "SendMessage", "ToolSearch"], timeout=300, cwd=STATE)
+    except Failure as error:
+        say(f"Messaging the chats: {error}")
+    working = lambda: {session for session, chat in awake().items() if chat.get("status") != "idle"}
+    going = set()
+    wait_for(lambda: going.update(working()) or set(names) <= going, 60, 1)
+    told = [name for session, name in names.items() if session in going]
+    if told:
+        report.ok(f"{len(told)} Cut Off Chat{'s' if len(told) != 1 else ''} Carrying On")
+    for session, name in names.items():
+        if session not in going:
+            report.warn(f"{name} Was Cut Off And Waits For You")
+
+
 def helper_pid_for(real):
     return next((pid for pid, folder in live_helpers().items()
                  if folder and os.path.realpath(folder) == real), None)
@@ -892,6 +1072,7 @@ def move_window(report, window, spaces):
             report.warn(f"{name} Stays Here While Its Claude Chat Or Task Runs")
             return 0
         browser = editor_state(window["uri"]) if window["kind"] == "folder" else None
+        chats = {folder: mine for folder, mine in open_chats().items() if folder == real}
         answer = request("close", 30, folder=real)
         if not answer or not answer.get("ok"):
             report.warn(f"{name} Did Not Close So It Stays Here")
@@ -909,6 +1090,7 @@ def move_window(report, window, spaces):
             report.warn(f"{name} Did Not Reopen")
             return 0
         restore_devtools(window, browser)
+        wake_chats(report, chats)
         if space["id"] not in opened["spaces"]:
             here = next((s for s in spaces if s["id"] in opened["spaces"]), None)
             report.warn(f"{name} Landed On {space_label(here or {})}")
@@ -1044,7 +1226,7 @@ def relaunch_chrome(report, snapshot):
 
 def do_update(report, job, snapshot):
     """Returns the windows that opened on the wrong Space because the screen was locked."""
-    deferred = []
+    deferred, chats = [], {}
     profiles = profiles_of(snapshot)
     vscode_was_running = running(VSCODE_BINARY)
     preflight_permissions()  # before anything quits: the first run's permission prompts show here
@@ -1054,6 +1236,8 @@ def do_update(report, job, snapshot):
 
     if vscode_was_running:
         say("Quitting VS Code")
+        chats = open_chats()
+        write_json(STATE / "chats.json", chats)
         if not quit_vscode():
             still_open = {os.path.realpath(f) for f in live_helpers().values() if f}
             report.warn("VS Code Did Not Quit, Updates Skipped")
@@ -1084,6 +1268,7 @@ def do_update(report, job, snapshot):
                 relaunch_chrome(report, snapshot)
             except Failure as error:
                 report.warn(f"Chrome: {error}")
+        wake_chats(report, chats)
     return deferred
 
 
@@ -1188,7 +1373,7 @@ def show_plan(snapshot, rows, busy, tasks=()):
         print()
         print(paint("⚠  Claude Chats Still Working", BOLD, YELLOW))
         for name in busy:
-            print(f"  {name}  {paint('Stops When VS Code Quits', DIM)}")
+            print(f"  {name}  {paint('Cut Off, Then Told To Carry On', DIM)}")
     if tasks:
         print()
         print(paint("⚠  Background Tasks Running", BOLD, YELLOW))
@@ -1261,7 +1446,7 @@ def cmd_app():
         question = "Update Chrome, VS Code and Claude Code, then reopen every window on its Space?"
         busy = busy_claude_sessions()
         if busy:
-            question += "\n\nClaude chats still working (quitting VS Code stops them):\n" + "\n".join(busy)
+            question += "\n\nClaude chats still working (cut off, then told to carry on):\n" + "\n".join(busy)
         tasks = windows_with_tasks()
         if tasks:
             question += "\n\nBackground tasks running (quitting VS Code stops them):\n" + "\n".join(tasks)

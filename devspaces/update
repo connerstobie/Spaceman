@@ -1229,8 +1229,12 @@ def do_update(report, job, snapshot):
     deferred, chats = [], {}
     profiles = profiles_of(snapshot)
     vscode_was_running = running(VSCODE_BINARY)
-    preflight_permissions()  # before anything quits: the first run's permission prompts show here
-    chrome_relaunch = update_chrome(report, True)
+    # Before anything quits: the first run's permission prompts show here. A Chrome that hangs takes no quit,
+    # and one that is ended instead brings its pages back only behind a Restore button: that is his to click.
+    chrome_answers = preflight_permissions()
+    if not chrome_answers:
+        report.warn("Chrome Does Not Answer, Force Quit And Reopen It")
+    chrome_relaunch = update_chrome(report, chrome_answers)
     vscode_target = stage_vscode_update() if vscode_was_running else None
     before, _ = vscode_version()
 
@@ -1493,11 +1497,17 @@ def preflight_spaceman(timeout=30):
 
 
 def preflight_permissions():
-    """Ask for the macOS permissions up front, while nothing has quit yet.
-    The first run shows "Update wants to control Spaceman / Google Chrome" prompts here."""
+    """Ask for the macOS permissions up front, while nothing has quit yet: the first run shows
+    "Update wants to control Spaceman / Google Chrome" here. False when Chrome does not answer."""
     preflight_spaceman(timeout=180)
     if running(CHROME_BINARY):
-        osascript(f'tell application id "{CHROME_ID}" to count windows', timeout=180)
+        try:
+            osascript(f'tell application id "{CHROME_ID}" to count windows', timeout=20 if screen_locked() else 180)
+        except Failure as error:
+            if "did not finish" not in str(error):
+                raise
+            return False
+    return True
 
 
 APPLET_SOURCE = """on run

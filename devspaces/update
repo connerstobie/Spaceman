@@ -385,7 +385,8 @@ def take_snapshot():
     active, spaces = current_spaces()
     by_id = {s["id"]: s for s in spaces}
     listing = spacectl("windows", VSCODE_ID, CHROME_ID)
-    vscode_windows = [w for w in listing["windows"] if w["bundle"] == VSCODE_ID]
+    # An untitled small one is an alert box, never a window to reopen.
+    vscode_windows = [w for w in listing["windows"] if w["bundle"] == VSCODE_ID and (w["title"] or w["w"] >= 400)]
     chrome_windows = [w for w in listing["windows"] if w["bundle"] == CHROME_ID]
     if vscode_windows and not listing["titlesVisible"]:
         raise Failure(SCREEN_RECORDING_HELP)
@@ -967,11 +968,13 @@ def awake():
 
 
 def open_chats():
-    """{folder: [{session, name, cut}]} for every one of them. `cut`: it is in the middle of a turn or has a
+    """{folder: [{session, name, cut}]} for every one of them that holds a message. `cut`: it is in the middle of a turn or has a
     command running, so quitting VS Code cuts it off."""
     listing = run(["/bin/ps", "-axo", "pid=,ppid=,command="], timeout=10).stdout
     chats = {}
     for session, chat in awake().items():
+        if not (claude_project(chat["cwd"]) / f"{session}.jsonl").exists():
+            continue  # an empty tab: VS Code opens a new one in its place
         chats.setdefault(os.path.realpath(chat["cwd"]), []).append({
             "session": session, "name": chat.get("name") or session[:8],
             "cut": chat.get("status") != "idle" or claude_commands_under(chat["pid"], listing)})

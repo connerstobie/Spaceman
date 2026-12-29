@@ -1160,8 +1160,6 @@ def run_job(job):
             notify("Update", ["Already Running"])
             return
         report = Report()
-        for stale in (RESULT_TITLE, RESULT_BODY):
-            stale.unlink(missing_ok=True)
         snapshot = job["snapshot"]
         say(f"Job: update, {len(snapshot['windows'])} VS Code windows")
         deferred = []
@@ -1445,6 +1443,10 @@ def cmd_update(args):
 def cmd_app():
     """Entry point inside Update.app (handed a job by the update command, or opened from Spotlight)."""
     LOGS.mkdir(parents=True, exist_ok=True)
+    # Before the question: Update.app shows whatever result is there when this ends, so a run
+    # canceled or stopped at the question showed the result of the last one, days old, as its own.
+    for stale in (RESULT_TITLE, RESULT_BODY):
+        stale.unlink(missing_ok=True)
     job = read_json(HANDOFF)
     HANDOFF.unlink(missing_ok=True)
     if job and time.time() - job.get("at", 0) > HANDOFF_MAX_AGE:

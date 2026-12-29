@@ -2,15 +2,14 @@
 //
 //   spacectl spaces                    every display's Spaces in Mission Control order, and the active one
 //   spacectl active                    the active Space's ManagedSpaceID on the main display
-//   spacectl windows <bundle id>...    normal windows of those apps: id, title, Space ids, bounds
-//   spacectl request-capture           ask macOS to list the calling app under Screen Recording
+//   spacectl windows <bundle id>...    normal windows of those apps: id, Space ids, bounds
 //   spacectl show <space id>           behind a locked screen only: make this Space the current one
 //
 // `show` exists because macOS ignores the switch gesture while the screen is locked, and a new
 // window opens on the Space the window server calls current. The Dock is not told, so the caller
 // puts the Space that was showing back before it ends; unlocked it is refused.
 // The rest uses the same private, read-only CGS calls Spaceman uses. No SIP changes.
-// Window titles need Screen Recording for the responsible process; without it "title" is null.
+// No window titles: they need Screen Recording, and nothing here may need a permission.
 // Built and run by devspaces; compiled with: swiftc -O spacectl.swift -o spacectl
 
 import AppKit
@@ -85,7 +84,6 @@ func windows(_ cid: CGSConnectionID, bundleIDs: Set<String>) -> [[String: Any]] 
             "id": windowID,
             "pid": Int(pid),
             "bundle": bundle,
-            "title": (window[kCGWindowName as String] as? String) ?? NSNull(),
             "spaces": spaceIDs,
             "onscreen": (window[kCGWindowIsOnscreen as String] as? Bool) ?? false,
             "x": bounds["X"] as? Double ?? 0,
@@ -124,9 +122,6 @@ case "spaces":
     emit(["active": cgsGetActiveSpace(cid), "displays": spaces(cid)])
 case "active":
     print(cgsGetActiveSpace(cid))
-case "request-capture":
-    // Adds the calling app to the Screen Recording list so the user can switch it on.
-    print(CGRequestScreenCaptureAccess())
 case "show" where args.count == 2:
     guard let target = Int(args[1]), show(cid, target) else {
         FileHandle.standardError.write("spacectl: no such Space, or the screen is not locked, or macOS did not switch\n".data(using: .utf8)!)
@@ -135,9 +130,9 @@ case "show" where args.count == 2:
     print(cgsGetActiveSpace(cid))
 case "windows" where args.count > 1:
     let listed = windows(cid, bundleIDs: Set(args.dropFirst()))
-    emit(["titlesVisible": CGPreflightScreenCaptureAccess(), "windows": listed])
+    emit(["windows": listed])
 default:
-    let usage = "usage: spacectl spaces | active | windows <bundle id>... | show <space id> | request-capture\n"
+    let usage = "usage: spacectl spaces | active | windows <bundle id>... | show <space id>\n"
     FileHandle.standardError.write(usage.data(using: .utf8)!)
     exit(64)
 }

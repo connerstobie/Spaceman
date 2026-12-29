@@ -41,6 +41,7 @@ STATE = HOME / "Library/Application Support/devspaces"
 LOGS = HOME / "Library/Logs/devspaces"
 SPACECTL = STATE / "bin/spacectl"
 SNAPSHOT = STATE / "snapshot.json"
+HOMES = STATE / "homes.json"  # {folder realpath: the Space it belongs on}, kept when a window is closed or a restart piles them up
 OWED = STATE / "owed-spaces.json"  # {folder realpath: saved Space} for windows a run left elsewhere
 HANDOFF = STATE / "handoff.json"
 LOCK = STATE / "lock"
@@ -74,7 +75,6 @@ HELPER_EXT = "connerstobie.devspaces-helper"
 HELPER_SRC = REPO / "vscode-helper"
 SKIP_PROFILES = {"Work"}  # a different Mac's setup; update never installs or updates anything there
 VSCE = "@vscode/vsce@4.0.0"
-TITLE_SEP = " — "  # VS Code joins window title parts with an em dash
 HANDOFF_MAX_AGE = 120
 DEVTOOLS_PREFS = HOME / "Library/Application Support/Code/Partitions/vscode-browser/Preferences"
 PHONE = STATE / "phone.json"  # the DevTools phone size to come back at; default is the user's 372 x 711
@@ -82,12 +82,6 @@ RESULT_TITLE = STATE / "result-title.txt"  # Update.app shows these as its own n
 RESULT_BODY = STATE / "result-body.txt"
 CLEAN_ENV = ["/usr/bin/env", "-i", f"HOME={HOME}", f"USER={os.environ.get('USER', '')}",
              f"LOGNAME={os.environ.get('USER', '')}", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
-
-SCREEN_RECORDING_HELP = (
-    "Window titles are hidden, so update cannot tell which folder each window shows. "
-    "Run update from VS Code's terminal, or allow Update in System Settings > "
-    "Privacy & Security > Screen & System Audio Recording."
-)
 
 
 class Failure(Exception):
@@ -288,28 +282,17 @@ def file_uri_to_path(uri):
     return urllib.request.url2pathname(uri[len("file://"):])
 
 
-def known_targets(storage):
-    """Folders and workspace files VS Code has opened, keyed by the name its window titles show."""
-    uris = []
-    windows = storage.get("windowsState", {})
-    for window in [windows.get("lastActiveWindow") or {}] + list(windows.get("openedWindows") or []):
-        uris.append(window.get("folder") or (window.get("workspace") or {}).get("configPath"))
-    uris.extend((storage.get("profileAssociations") or {}).get("workspaces", {}).keys())
+def saved_targets(storage):
+    """The folders and workspace files VS Code last saved as open, [{path, kind, uri}]."""
+    state = storage.get("windowsState", {})
     targets = {}
-    for uri in uris:
+    for window in [state.get("lastActiveWindow") or {}] + list(state.get("openedWindows") or []):
+        uri = window.get("folder") or (window.get("workspace") or {}).get("configPath")
         path = file_uri_to_path(uri)
-        if not path:
-            continue
-        if path.endswith(".code-workspace"):
-            if "/Code/Workspaces/" in path:
-                continue  # untitled workspaces all share one title
-            name, kind = f"{Path(path).stem} (Workspace)", "workspace"
-        else:
-            name, kind = Path(path).name, "folder"
-        entry = {"path": path, "kind": kind, "uri": uri}
-        same = targets.setdefault(name, [])
-        if all(existing["path"] != path for existing in same):
-            same.append(entry)
+        if not path or "/Code/Workspaces/" in path or not Path(path).exists():
+            continue  # an untitled workspace has no file of its own to open
+        kind = "workspace" if path.endswith(".code-workspace") else "folder"
+        targets.setdefault(os.path.realpath(path), {"path": path, "kind": kind, "uri": uri})
     return targets
 
 
@@ -319,20 +302,6 @@ def profile_name(storage, uri):
         if profile.get("location") == location:
             return profile.get("name")
     return None  # the default profile
-
-
-def match_title(title, targets, open_folders=()):
-    """The folder a window title shows. Two folders with the same name are told apart by
-    which one is open; when that cannot settle it, None (the window is reported, not guessed)."""
-    for segment in reversed((title or "").split(TITLE_SEP)):
-        candidates = targets.get(segment)
-        if not candidates:
-            continue
-        if len(candidates) == 1:
-            return candidates[0]
-        open_ones = [c for c in candidates if os.path.realpath(c["path"]) in open_folders]
-        return open_ones[0] if len(open_ones) == 1 else None
-    return None
 
 
 def editor_state(folder_uri):
@@ -381,54 +350,102 @@ def first_active_browser(node):
 
 # ---------------------------------------------------------------- snapshot
 
+def place_folders(folders, homes, seen, on, active):
+    """{folder: Space id}. macOS tells which Spaces hold a VS Code window, but not which window is
+    which without Screen Recording, so a folder's remembered home decides.
+    `homes`: {folder: Space id} remembered, `seen`: {folder: Space id} its helper last had the focus on,
+    `on`: the Space id of each VS Code window.
+    A folder moved for good shows as one home left empty and one window on a Space that is nobody's
+    home. Windows piled on another folder's Space are what a restart does: the homes stand."""
+    placed = {f: homes[f] for f in folders if homes.get(f) is not None}
+    empty = [f for f in placed if placed[f] not in on]
+    fresh = [f for f in folders if f not in placed]
+    strays = [space for space in on if space not in placed.values()]
+    if len(empty) == 1 and len(strays) == 1 and not fresh:
+        placed[empty[0]] = strays[0]
+    for folder in fresh:
+        spare = set(strays) or set(on)
+        placed[folder] = seen.get(folder) or (spare.pop() if len(spare) == 1 else active)
+    return placed
+
+
 def take_snapshot():
     active, spaces = current_spaces()
     by_id = {s["id"]: s for s in spaces}
-    listing = spacectl("windows", VSCODE_ID, CHROME_ID)
-    # An untitled small one is an alert box, never a window to reopen.
-    vscode_windows = [w for w in listing["windows"] if w["bundle"] == VSCODE_ID and (w["title"] or w["w"] >= 400)]
-    chrome_windows = [w for w in listing["windows"] if w["bundle"] == CHROME_ID]
-    if vscode_windows and not listing["titlesVisible"]:
-        raise Failure(SCREEN_RECORDING_HELP)
+    listing = spacectl("windows", VSCODE_ID, CHROME_ID)["windows"]
+    # A small one is an alert box, never a window to reopen.
+    open_windows = [w for w in listing if w["bundle"] == VSCODE_ID and w["w"] >= 400]
+    # A full-screen window's Space goes away with it, so it is nobody's home.
+    normal = [s["id"] for s in spaces if not s["fullscreen"]]
+    on = [w["spaces"][0] for w in open_windows if len(w["spaces"]) == 1 and w["spaces"][0] in normal]
     storage = vscode_storage()
-    targets = known_targets(storage)
-    open_folders = {os.path.realpath(f) for f in live_helpers().values() if f}
-    order = {s["id"]: index for index, s in enumerate(spaces)}
-    owed = read_json(OWED) or {}
-    windows, unmatched = [], []
-    for window in vscode_windows:
-        target = match_title(window["title"], targets, open_folders)
-        space = by_id.get(window["spaces"][0]) if len(window["spaces"]) == 1 else None
-        if target and Path(target["path"]).resolve().is_relative_to(STATE.resolve()):
-            continue  # update's own scratch folders are never reopened
-        if not target or not space or space["fullscreen"]:
-            title = "".join(c if c.isprintable() else "?" for c in (window["title"] or ""))
-            unmatched.append(title or f"window {window['id']}")
+    saved = saved_targets(storage)
+    targets, seen, empty = {}, {}, 0
+    for marker in helper_markers().values():
+        path = marker.get("workspace") or marker.get("folder")
+        if not path:
+            empty += 1
             continue
-        # A window an earlier run could not put back sits on the wrong Space: its home is the
-        # one that run was asked for, never where it was left.
-        home = owed.get(os.path.realpath(target["path"]))
-        windows.append({
-            "path": target["path"],
-            "kind": target["kind"],
-            "uri": target["uri"],
-            "profile": profile_name(storage, target["uri"]),
-            "space": home if isinstance(home, dict) and home.get("name") else {"id": space["id"], "name": space["name"]},
-        })
+        real = os.path.realpath(path)
+        kind = "workspace" if path.endswith(".code-workspace") else "folder"
+        targets[real] = saved.get(real) or {"path": path, "kind": kind, "uri": Path(path).as_uri()}
+        if marker.get("space") in normal:
+            seen[real] = marker["space"]
+    # A window whose helper is not running yet, or not installed: VS Code's own list has it.
+    for real, target in saved.items():
+        if len(targets) + empty < len(open_windows):
+            targets.setdefault(real, target)
+    # update's own scratch folders are never reopened
+    targets = {real: t for real, t in targets.items() if not Path(real).is_relative_to(STATE.resolve())}
+
+    # A window an earlier run could not put back sits on the wrong Space: its home is the
+    # one that run was asked for, never where it was left.
+    owed = read_json(OWED) or {}
+    remembered = {**known_homes(), **owed}
+    homes = {}
+    for real in targets:
+        space = resolve_space(remembered[real], spaces) if real in remembered else None
+        if space:
+            homes[real] = space["id"]
+    placed = place_folders(list(targets), homes, seen, on, active if active in normal else normal[0])
+    placed.update({real: homes[real] for real in owed if real in homes})
+    windows = []
+    for real, target in targets.items():
+        space = by_id[placed[real]]
+        windows.append({**target, "profile": profile_name(storage, target["uri"]),
+                        "space": {"id": space["id"], "name": space["name"]}})
     # Space order, with the Space the user is on last so the run ends there.
+    order = {s["id"]: index for index, s in enumerate(spaces)}
     windows.sort(key=lambda w: (w["space"]["id"] == active, order.get(w["space"]["id"], 99)))
     chrome = {}
-    for window in chrome_windows:
-        for space_id in window["spaces"][:1]:
+    for window in listing:
+        for space_id in window["spaces"][:1] if window["bundle"] == CHROME_ID else []:
             chrome[str(space_id)] = chrome.get(str(space_id), 0) + 1
     return {
         "v": 1,
         "at": datetime.datetime.now().isoformat(timespec="seconds"),
         "active": {"id": active, "name": by_id.get(active, {}).get("name", "")},
         "windows": windows,
-        "unmatched": unmatched,
+        "unmatched": ["A Window With No Folder"] * empty,
         "chrome": chrome,
     }
+
+
+def known_homes():
+    """{folder realpath: Space}; before the first homes.json, the last snapshot's windows."""
+    homes = read_json(HOMES)
+    if homes is None:
+        windows = (read_json(SNAPSHOT) or {}).get("windows") or []
+        homes = {os.path.realpath(w["path"]): w["space"] for w in windows}
+    return homes
+
+
+def save_snapshot(snapshot):
+    """Keep the snapshot a run starts from, and each folder's Space for the runs after it."""
+    homes = known_homes()
+    homes.update({os.path.realpath(w["path"]): w["space"] for w in snapshot["windows"]})
+    write_json(HOMES, homes)
+    write_json(SNAPSHOT, snapshot)
 
 
 def describe_snapshot(snapshot):
@@ -514,20 +531,22 @@ def ensure_helper(profiles):
     return ready
 
 
+def helper_markers():
+    """{extension host pid: its marker} for every window whose helper is running."""
+    table, found = programs(), {}
+    for marker in READY.glob("*.json"):
+        pid = int(marker.stem) if marker.stem.isdigit() else 0
+        # A restart leaves markers behind, and their pids are soon other programs.
+        if pid in table and table[pid][2].startswith(str(VSCODE)):
+            found[pid] = read_json(marker) or {}
+        elif table:
+            marker.unlink(missing_ok=True)
+    return found
+
+
 def live_helpers():
     """{extension host pid: folder} for every window whose helper is running."""
-    alive = {}
-    for marker in READY.glob("*.json"):
-        try:
-            pid = int(marker.stem)
-            os.kill(pid, 0)
-        except (ValueError, ProcessLookupError):
-            marker.unlink(missing_ok=True)
-            continue
-        except PermissionError:
-            continue
-        alive[pid] = (read_json(marker) or {}).get("folder")
-    return alive
+    return {pid: marker.get("folder") for pid, marker in helper_markers().items()}
 
 
 def request(kind, timeout, **fields):
@@ -1430,7 +1449,7 @@ def cmd_update(args):
     if [w["path"] for w in fresh["windows"]] != [w["path"] for w in snapshot["windows"]]:
         print(paint("Windows Changed While Waiting, Using These", YELLOW))
         show_plan(fresh, [], [])
-    write_json(SNAPSHOT, fresh)
+    save_snapshot(fresh)
     write_json(HANDOFF, {"mode": "update", "snapshot": fresh, "at": time.time()})
     run(CLEAN_ENV + ["/usr/bin/open", "-a", APP], check=True)
     print()
@@ -1464,11 +1483,8 @@ def cmd_app():
             return
         try:
             ensure_spacectl()
-            if not spacectl("windows", VSCODE_ID)["titlesVisible"]:
-                run([SPACECTL, "request-capture"], timeout=10)
-                raise Failure("Allow Update under Screen Recording, then open it again")
             snapshot = prepare()
-            write_json(SNAPSHOT, snapshot)
+            save_snapshot(snapshot)
             job = {"mode": "update", "snapshot": snapshot}
         except Failure as error:
             notify("Update Needs A Look", [str(error)])

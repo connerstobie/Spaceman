@@ -237,7 +237,7 @@ the user's map lives in `~/Library/Application Support/devspaces/`).
   nobody can click: those end first.
 - **The work runs inside `~/Applications/Update.app`** (an osacompile applet that calls
   `update --app`), so VS Code quitting cannot kill it and it has its own macOS permissions (Automation for
-  Spaceman and Chrome; Screen Recording only when started from Spotlight, for window titles).
+  Spaceman and Chrome, and no other: never add a step that needs Screen Recording).
   `update` rebuilds it only when its source changes: a rebuild changes its signature and macOS
   drops its permissions.
 - **Updates go through each app's own updater:** `GoogleUpdater --update-apps` (per user),
@@ -247,7 +247,10 @@ the user's map lives in `~/Library/Application Support/devspaces/`).
 - **Facts measured on Conner's Mac (macOS 26):** Chrome's AppleScript `version` reads the bundle on
   disk, not the running build; the running build is in Chrome's `Last Version` file. BSD `pgrep`
   skips its own ancestors, so `update` passes `-a` (VS Code is an ancestor when run in its terminal).
-  Window titles from `CGWindowListCopyWindowInfo` need Screen Recording for the responsible app.
+  Window titles from `CGWindowListCopyWindowInfo` need Screen Recording for the responsible app, so nothing
+  reads them: each window's helper says which folder it holds, and `homes.json` remembers each folder's Space.
+  A home changes only when it stands empty and one window sits on a Space that is nobody's home
+  (`place_folders`); windows a restart piled on one Space keep their homes.
   VS Code's integrated browser saves only a tab's URL and title, so DevTools (and DevTools' device
   mode) must be reopened with `workbench.action.browser.toggleDevTools` on the front browser tab.
 - **Chrome's `--restore-last-session` puts its windows back on their Spaces** with the screen unlocked; behind a

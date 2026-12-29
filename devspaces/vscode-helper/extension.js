@@ -17,6 +17,7 @@ const vscode = require('vscode');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFile } = require('child_process');
 
 const BASE = path.join(os.homedir(), 'Library', 'Application Support', 'devspaces');
 const REQUESTS = path.join(BASE, 'requests');
@@ -46,8 +47,34 @@ function activate(context) {
     }
 
     const marker = path.join(READY, `${process.pid}.json`);
-    const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null;
-    fs.writeFileSync(marker, JSON.stringify({ pid: process.pid, folder, at: Date.now() }), { mode: 0o600 });
+    const mark = {
+        pid: process.pid,
+        folder: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null,
+        workspace: vscode.workspace.workspaceFile?.scheme === 'file' ? vscode.workspace.workspaceFile.fsPath : null,
+        at: Date.now(),
+    };
+    const save = () => fs.writeFileSync(marker, JSON.stringify(mark), { mode: 0o600 });
+    save();
+    // The window in use is on the Space that is showing. update takes it as the home of a folder it
+    // does not know yet: macOS tells no program which window is which without Screen Recording.
+    let settle;
+    const noteSpace = () => {
+        clearTimeout(settle);
+        settle = setTimeout(() => { // the switch to a window's Space takes a moment
+            execFile(path.join(BASE, 'bin', 'spacectl'), ['active'], { timeout: 5000 }, (error, stdout) => {
+                const space = Number.parseInt(stdout, 10);
+                if (!error && space > 0 && vscode.window.state.focused && fs.existsSync(marker)) {
+                    mark.space = space;
+                    save();
+                }
+            });
+        }, 1500);
+    };
+    context.subscriptions.push(vscode.window.onDidChangeWindowState((state) => state.focused && noteSpace()));
+    context.subscriptions.push({ dispose: () => clearTimeout(settle) });
+    if (vscode.window.state.focused) {
+        noteSpace();
+    }
     context.subscriptions.push({ dispose: () => fs.rmSync(marker, { force: true }) });
 
     const watcher = fs.watch(REQUESTS, () => scan());

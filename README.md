@@ -319,6 +319,7 @@ update, asks once, then quits, updates and reopens. "Update" in Spotlight runs t
   and tells the ones that were cut off in the middle of work to carry on (one short headless Claude turn).
 - **Works behind a locked screen:** macOS ignores the usual switch there, so the window server is asked for the Space.
 - **A VS Code that hangs is ended** instead of quit, unless it holds unsaved files.
+- **No Screen Recording permission:** each window's helper says which folder it holds, and `update` remembers each folder's Space.
 - **Needs:** Spaceman 1.29.0 or later, Xcode command line tools (`swiftc`), Node (`npx`, to package the helper).
 - Logs go to `~/Library/Logs/devspaces/`, state to `~/Library/Application Support/devspaces/`.
 

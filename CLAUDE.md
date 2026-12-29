@@ -219,7 +219,8 @@ the user's map lives in `~/Library/Application Support/devspaces/`).
   claims it by atomic rename, answers in `responses/<id>.json`. Requests with a `folder` are only
   claimed by that folder's window. Types: `open`, `devtools`, `check-update`, `quit`, `close` (folder-targeted;
   refused while the window has unsaved files), `close-chat` (closes the one Claude Code chat tab whose label is
-  the given title or its shortened form; refused when none or more than one fits), `open-chat` (wakes one chat by
+  the given title or its shortened form; refused when none or more than one fits), `close-chat-session`
+  (the same by session id, for a label two chats share), `open-chat` (wakes one chat by
   its session id), `front-tabs` (puts back the tabs that were in front before the first `open-chat`).
 - **Behind a locked screen macOS ignores Spaceman's switch gesture**, so `spacectl show` has the window server
   switch (refused when unlocked). The Dock is not told: the Space that was showing is put back at the end. A

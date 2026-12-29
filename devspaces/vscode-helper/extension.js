@@ -175,6 +175,9 @@ async function perform(request) {
         case 'close-chat':
             await closeChatTab(request.title);
             return;
+        case 'close-chat-session':
+            await closeChatSession(request.session, request.title);
+            return;
         case 'open-chat':
             await openChat(request.session);
             return;
@@ -252,6 +255,42 @@ async function closeChatTab(title) {
     }
 }
 
+// Closes a chat whose cut tab label another chat's tab shows too: the Claude extension brings the
+// tab of that session to the front, and that one is closed. The tabs that were in front come back.
+async function closeChatSession(session, title) {
+    if (typeof session !== 'string' || !SESSION_ID.test(session) || typeof title !== 'string' || !title || title.length > 200) {
+        throw new Error('Close-chat-session needs a session id and a title.');
+    }
+    if (!chatTabs().some((tab) => labelFits(tab.label, title))) {
+        throw new Error('No chat tab with that title.');
+    }
+    const count = chatTabs().length;
+    const front = vscode.window.tabGroups.all.map((group) => [group.viewColumn, group.tabs.indexOf(group.activeTab)]);
+    const inUse = vscode.window.tabGroups.activeTabGroup.viewColumn;
+    await vscode.commands.executeCommand('claude-vscode.editor.open', session);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const group = vscode.window.tabGroups.activeTabGroup;
+    const tab = group.activeTab;
+    const opened = chatTabs().length > count; // it had no tab, so the command made one
+    if (!tab || !chatTabs().includes(tab) || !(opened || labelFits(tab.label, title))) {
+        throw new Error('Its tab did not come to the front.');
+    }
+    const closed = [group.viewColumn, group.tabs.indexOf(tab)];
+    log.appendLine(`Closing the chat tab "${tab.label}" by its session.`);
+    if (!await vscode.window.tabGroups.close(tab)) {
+        throw new Error('The tab did not close.');
+    }
+    fronts = {
+        inUse,
+        tabs: front.filter(([column, index]) => opened || column !== closed[0] || index !== closed[1])
+            .map(([column, index]) => [column, column === closed[0] && index > closed[1] ? index - 1 : index]),
+    };
+    await showFrontTabs();
+    if (opened) {
+        throw new Error('No chat tab with that title.');
+    }
+}
+
 // The tab in front of each group before the first chat was woken: [column, index], and the group in use.
 let fronts;
 
@@ -289,7 +328,8 @@ function chatTabs() {
         tab.input instanceof vscode.TabInputWebview && tab.input.viewType.endsWith('claudeVSCodePanel'));
 }
 
-function labelFits(label, title) {
+function labelFits(shown, title) {
+    const label = shown.trimEnd(); // two tabs cut to one label are told apart by spaces at the end
     if (label === title) {
         return true;
     }

@@ -2,7 +2,7 @@
   "name": "devspaces-helper",
   "displayName": "Devspaces Helper",
   "description": "Opens folders in new windows, quits, checks for updates, and wakes or closes a chat tab when the local devspaces script asks, so new windows land on the macOS Space the script is showing.",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "publisher": "connerstobie",
   "license": "MIT",
   "private": true,
